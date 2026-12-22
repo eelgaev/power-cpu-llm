@@ -42,6 +42,11 @@ pub struct Sampling {
     pub top_k: usize,
     /// In (0, 1]; 1 disables nucleus filtering.
     pub top_p: f32,
+    /// OpenAI's penalties, in [-2, 2]: each logit drops by `presence_penalty`
+    /// if its token already appears in the output and by `frequency_penalty`
+    /// per appearance. 0 (the default) leaves the logits untouched.
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
 }
 impl Default for Sampling {
     fn default() -> Self {
@@ -49,6 +54,8 @@ impl Default for Sampling {
             temperature: 1.0,
             top_k: 64,
             top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         }
     }
 }

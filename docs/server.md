@@ -42,26 +42,34 @@ Startup prints the resolved backend, the worker CPUs and the context limit.
 
 ### Request fields
 
+A field set to `null` counts as absent, and unknown fields are ignored, as with OpenAI. Only what the engine cannot do is a 400.
+
 | Field | Handling |
 |---|---|
-| `messages` | required; roles `system` (first message only), `user`, `assistant`; each message has only `role` and `content`, a string or text parts |
+| `messages` | required; roles `system` (first message only), `developer` (rendered as `system`), `user`, `assistant`; `content` a string, `null` or text parts. Other message fields (`name`, `refusal`, `reasoning_content`, a part's `cache_control`, an empty `tool_calls`) are dropped. |
 | `model` | optional; must equal the served model id |
-| `max_completion_tokens` / `max_tokens` | optional, positive (default 256; give at most one) |
+| `max_completion_tokens` / `max_tokens` | optional, positive (default 256); with both, `max_completion_tokens` wins |
 | `temperature`, `top_p`, `top_k` | Gemma 4 only: `temperature` in [0, 2], `top_p` in (0, 1], `top_k` ≥ 0 (default: the model's 1.0 / 0.95 / 64). DiffusionGemma rejects them: its sampler has its own temperature schedule. |
+| `presence_penalty`, `frequency_penalty` | in [-2, 2], default 0; Gemma 4 applies them to the logits over the tokens generated so far (OpenAI's definition). DiffusionGemma accepts only 0. |
+| `stop` | a string or up to 4 strings, matched in the content (not the reasoning); generation ends there with `finish_reason: "stop"`, and the stop text is not returned. Streaming holds back text that could be the start of a stop sequence. |
 | `seed` | optional unsigned integer (default 7) |
 | `stream` | optional boolean |
+| `stream_options` | `include_usage: true` (with `stream`): every chunk has `"usage": null`, and a last chunk with `choices: []` carries `usage` before `[DONE]`. `include_obfuscation` is ignored. |
 | `include_reasoning` | optional boolean (default false): also return the thought channel as `reasoning_content` |
 | `n` | only `1` |
+| `logprobs`, `top_logprobs` | only `false` / `0` |
+| `logit_bias` | only `{}` |
+| `response_format` | only `{"type": "text"}` |
+| `tools`, `functions`, `tool_choice`, `function_call` | only empty lists and `"none"` / `"auto"` (no tool calling) |
 | `chat_template_kwargs` | `enable_thinking`, `preserve_thinking` |
 | `reasoning_effort` | optional string: `none`, `minimal` and `off` turn thinking off, any other value on (the template has no effort levels). `chat_template_kwargs.enable_thinking` wins over it. |
-| **anything else** | **400 `invalid_request`**: for example `stop`, `tools`, `logprobs`, penalties, `response_format`, image parts, tool messages and tool calls |
-
-Unsupported fields are never ignored silently.
+| `user`, `metadata`, `store`, `service_tier`, `parallel_tool_calls`, `prediction`, `modalities` | accepted and ignored |
+| `audio`, image parts, tool messages and tool calls | **400 `invalid_request`** |
 
 ### Responses
 
 - **Non-streaming:** `chat.completion` with `id` (`chatcmpl-N`), `created`, `model`, `choices[0].message.{role, content[, reasoning_content]}`, `finish_reason` (`stop` or `length`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`).
-- **Streaming (SSE):** a `chat.completion.chunk` per token (Gemma 4) or per committed canvas (DiffusionGemma; drafts are never sent), then a final chunk with `finish_reason` and `usage`, then `data: [DONE]`. A keep-alive comment is sent every 10 s.
+- **Streaming (SSE):** a `chat.completion.chunk` per token (Gemma 4) or per committed canvas (DiffusionGemma; drafts are never sent), then a final chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `choices: []` and `usage`, then `data: [DONE]`. A keep-alive comment is sent every 10 s.
 - **Errors:** `{"error": {"message", "type", "param", "code"}}`. Partial content is never presented as a choice.
 
 | Situation | Status | Code |
