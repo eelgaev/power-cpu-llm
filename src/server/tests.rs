@@ -21,6 +21,11 @@ fn keyed_state(queue: usize, api_key: Option<&str>) -> (AppState, mpsc::Receiver
             slots: Arc::new(Semaphore::new(queue + 1)),
             counter: Arc::new(AtomicU64::new(1)),
             api_key: api_key.map(Arc::from),
+            card: Arc::new(models::ModelCard {
+                id: "test".into(),
+                context: 4096,
+                ..Default::default()
+            }),
         },
         receiver,
     )
@@ -50,7 +55,24 @@ async fn models_and_every_unsupported_field_are_checked() {
         .unwrap();
     let value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(value["object"], "list");
     assert_eq!(value["data"][0]["id"], "test");
+    assert_eq!(value["data"][0]["context_length"], 4096);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(value["model_alias"], "test");
+    assert_eq!(value["chat_template_caps"]["supports_tools"], false);
     for field in [
         "tools",
         "stop",
@@ -269,4 +291,47 @@ async fn api_key_is_required_when_set() {
         .unwrap();
     let response = router.oneshot(unknown).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn reasoning_effort_switches_thinking_unless_the_kwarg_is_set() {
+    let thinking = |extra: Value| {
+        let mut value = body();
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        ChatInput::parse(value, "test", true).map(|input| input.chat.enable_thinking)
+    };
+    let thinking_ok = |extra: Value| thinking(extra).ok();
+    assert_eq!(thinking_ok(json!({})), Some(false));
+    for effort in ["low", "medium", "high", "xhigh", "max"] {
+        assert_eq!(
+            thinking_ok(json!({"reasoning_effort": effort})),
+            Some(true),
+            "{effort}"
+        );
+    }
+    for effort in ["none", "minimal", "off"] {
+        assert_eq!(
+            thinking_ok(json!({"reasoning_effort": effort})),
+            Some(false),
+            "{effort}"
+        );
+    }
+    assert_eq!(thinking_ok(json!({"reasoning_effort": null})), Some(false));
+    assert_eq!(
+        thinking_ok(
+            json!({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": false}})
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        thinking_ok(
+            json!({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": true}})
+        ),
+        Some(true)
+    );
+    let error = thinking(json!({"reasoning_effort": 3})).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
 }
