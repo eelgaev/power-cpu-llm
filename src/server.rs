@@ -404,7 +404,112 @@ impl Stream for EventStream {
 }
 
 fn chunk(job: &Job, model: &str, delta: Value, finish: Value) -> Value {
-    json!({"id":job.id,"created":job.created,"model":model,"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    let mut value = json!({"id":job.id,"created":job.created,"model":model,"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    if job.input.include_usage {
+        value["usage"] = Value::Null;
+    }
+    value
+}
+
+/// The stream's last chunks for a successful `completion`: the finish chunk
+/// and, with `stream_options.include_usage`, a chunk with no choices that
+/// carries `usage` (OpenAI's order; `[DONE]` follows).
+fn finish_chunks(job: &Job, model: &str, completion: &Value) -> Vec<Value> {
+    let mut chunks = vec![chunk(
+        job,
+        model,
+        json!({}),
+        completion["choices"][0]["finish_reason"].clone(),
+    )];
+    if job.input.include_usage {
+        chunks.push(json!({"id":job.id,"created":job.created,"model":model,"object":"chat.completion.chunk","choices":[],"usage":completion["usage"]}));
+    }
+    chunks
+}
+
+/// `stop` sequences over the content as it streams: text that could still be
+/// the start of a stop sequence is held back until it is not.
+struct StopMatcher {
+    stops: Vec<String>,
+    content: String,
+    /// Bytes of `content` already released.
+    released: usize,
+    /// Byte offset of the first stop sequence, once seen.
+    hit: Option<usize>,
+}
+impl StopMatcher {
+    fn new(stops: Vec<String>) -> Self {
+        Self {
+            stops,
+            content: String::new(),
+            released: 0,
+            hit: None,
+        }
+    }
+    /// Adds content; returns the text that is now safe to release (none
+    /// after a stop sequence).
+    fn push(&mut self, text: &str) -> String {
+        if self.hit.is_some() {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return text.to_owned();
+        }
+        // A stop may start in the held-back text before `text`.
+        let from = self.released;
+        self.content.push_str(text);
+        let tail = &self.content[from..];
+        if let Some(at) = self
+            .stops
+            .iter()
+            .filter_map(|stop| tail.find(stop.as_str()))
+            .min()
+        {
+            self.hit = Some(from + at);
+            self.released = from + at;
+            return tail[..at].to_owned();
+        }
+        // Hold back the longest suffix that is a proper prefix of a stop.
+        let held = self
+            .stops
+            .iter()
+            .flat_map(|stop| {
+                (1..stop.len())
+                    .filter(|&n| stop.is_char_boundary(n) && tail.ends_with(&stop[..n]))
+                    .max()
+            })
+            .max()
+            .unwrap_or(0);
+        let end = self.content.len() - held;
+        self.released = end;
+        self.content[from..end].to_owned()
+    }
+    /// The held-back text at the end of the output (none after a stop).
+    fn flush(&mut self) -> String {
+        if self.hit.is_some() {
+            return String::new();
+        }
+        let rest = self.content[self.released..].to_owned();
+        self.released = self.content.len();
+        rest
+    }
+    /// Content updates through the matcher; reasoning passes unchanged.
+    fn filter(&mut self, updates: Vec<Update>) -> Vec<Update> {
+        let mut out = Vec::with_capacity(updates.len());
+        for update in updates {
+            match update {
+                Update::Content(text) => {
+                    let text = self.push(&text);
+                    if !text.is_empty() {
+                        out.push(Update::Content(text));
+                    }
+                }
+                _ if self.hit.is_some() => {}
+                update => out.push(update),
+            }
+        }
+        out
+    }
 }
 fn delta(updates: Vec<Update>, include_reasoning: bool, first: bool) -> Value {
     let mut content = String::new();
@@ -494,6 +599,7 @@ fn execute(
     }
     let mut first = true;
     let mut failure = None;
+    let mut stop = StopMatcher::new(std::mem::take(&mut job.input.stop));
     while !session.is_finished() {
         if job.cancelled() {
             session.cancel();
@@ -508,7 +614,11 @@ fn execute(
         };
         assembler.observe(&event);
         if let Event::Commit { tokens, .. } = &event {
-            match parser.push(tokens) {
+            match parser.push(tokens).map(|updates| stop.filter(updates)) {
+                Ok(_) if stop.hit.is_some() && !job.input.stream => {
+                    session.cancel();
+                    break;
+                }
                 Ok(updates) if job.input.stream && !job.cancelled() => {
                     if job
                         .output
@@ -524,6 +634,10 @@ fn execute(
                         break;
                     }
                     first = false;
+                    if stop.hit.is_some() {
+                        session.cancel();
+                        break;
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -542,32 +656,48 @@ fn execute(
     if job.cancelled() {
         return;
     }
-    let mut value = completion.to_json();
+    let mut value = match stop.hit {
+        // Cancelled at a stop sequence: the content up to it, finish "stop".
+        Some(at) if failure.is_none() => completion_json(&completion, &stop.content[..at]),
+        _ => completion.to_json(),
+    };
     if let Some(error) = failure {
         value = error.value();
-    } else if let CompletionFinish::Error(error) = &completion.finish {
+    } else if stop.hit.is_none()
+        && let CompletionFinish::Error(error) = &completion.finish
+    {
         value = ApiError::internal(error.to_string()).value();
+    } else if stop.hit.is_none() && !stop.stops.is_empty() {
+        // A stop sequence only in the parser's trailing text.
+        if let Some(at) = stop
+            .stops
+            .iter()
+            .filter_map(|s| completion.content.find(s.as_str()))
+            .min()
+        {
+            value = completion_json(&completion, &completion.content[..at]);
+        }
     }
     if job.input.stream {
         if value.get("error").is_some() {
             let _ = job.output.blocking_send(value);
         } else {
-            if !parsed.trailing.is_empty() {
+            let mut trailing = stop.filter(parsed.trailing);
+            let rest = stop.flush();
+            if !rest.is_empty() {
+                trailing.push(Update::Content(rest));
+            }
+            if !trailing.is_empty() {
                 let _ = job.output.blocking_send(chunk(
                     &job,
                     model,
-                    delta(parsed.trailing, job.input.include_reasoning, first),
+                    delta(trailing, job.input.include_reasoning, first),
                     Value::Null,
                 ));
             }
-            let mut final_chunk = chunk(
-                &job,
-                model,
-                json!({}),
-                value["choices"][0]["finish_reason"].clone(),
-            );
-            final_chunk["usage"] = value["usage"].clone();
-            let _ = job.output.blocking_send(final_chunk);
+            for chunk in finish_chunks(&job, model, &value) {
+                let _ = job.output.blocking_send(chunk);
+            }
         }
         let _ = job.output.blocking_send(json!("[DONE]"));
     } else {
@@ -578,6 +708,17 @@ fn execute(
         }
         let _ = job.output.blocking_send(value);
     }
+}
+
+/// A successful completion whose content is `content` (cut at a stop
+/// sequence), finish reason `stop`.
+fn completion_json(completion: &crate::engine::completion::Completion, content: &str) -> Value {
+    let completion = crate::engine::completion::Completion {
+        content: content.to_owned(),
+        finish: CompletionFinish::Stop,
+        ..completion.clone()
+    };
+    completion.to_json()
 }
 
 #[cfg(test)]

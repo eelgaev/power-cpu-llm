@@ -54,6 +54,8 @@ impl<'r, 'a> ArRunner<'r, 'a> {
             || config.max_context_tokens == 0
             || !(s.temperature >= 0.0 && s.temperature.is_finite())
             || !(s.top_p > 0.0 && s.top_p <= 1.0)
+            || !s.presence_penalty.is_finite()
+            || !s.frequency_penalty.is_finite()
             || prompt
                 .iter()
                 .chain(&config.eos_ids)
@@ -192,7 +194,9 @@ impl<'r, 'a> ArRunner<'r, 'a> {
                     .clone()
                     .ok_or(Error::Contract("missing last hidden row"))?;
                 let logits = self.runtime.logits(&[last])?;
-                let token = sample(&logits, &self.config.sampling, &mut self.rng)?;
+                let sampling = &self.config.sampling;
+                let logits = penalized(&logits, sampling, [&self.output.tokens, &[]]);
+                let token = sample(&logits, sampling, &mut self.rng)?;
                 Ok(self.commit(token))
             }
         }
@@ -257,11 +261,12 @@ impl<'r, 'a> ArRunner<'r, 'a> {
         inputs.push(previous);
         inputs.extend_from_slice(&drafts);
         let vocabulary = self.runtime.specification().vocabulary;
-        let (runtime, sampling, rng, eos) = (
+        let (runtime, sampling, rng, eos, history) = (
             self.runtime,
             &self.config.sampling,
             &mut self.rng,
             &self.config.eos_ids,
+            &self.output.tokens,
         );
         let mut accepted = Vec::with_capacity(inputs.len());
         let hidden = self
@@ -269,7 +274,9 @@ impl<'r, 'a> ArRunner<'r, 'a> {
             .encode_speculative(&inputs, &mut self.cache, &mut |rows| {
                 let logits = runtime.logits(rows)?;
                 for (i, row) in logits.chunks_exact(vocabulary).enumerate() {
-                    let token = sample(row, sampling, rng)
+                    // Row i follows the committed tokens and drafts[..i].
+                    let row = penalized(row, sampling, [history, &drafts[..i]]);
+                    let token = sample(&row, sampling, rng)
                         .map_err(|_| crate::engine::operators::Error::Parameter("sampling"))?;
                     accepted.push(token);
                     // Row i + 1 is valid only if this row's token is the draft it
@@ -311,6 +318,32 @@ impl Ord for Ranked {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other.0.total_cmp(&self.0).then(self.1.cmp(&other.1))
     }
+}
+
+/// `logits` with OpenAI's presence and frequency penalties applied for the
+/// tokens generated so far (`history`, in two parts); borrowed unchanged when
+/// both penalties are 0.
+pub(super) fn penalized<'l>(
+    logits: &'l [f32],
+    s: &Sampling,
+    history: [&[u32]; 2],
+) -> std::borrow::Cow<'l, [f32]> {
+    if (s.presence_penalty == 0.0 && s.frequency_penalty == 0.0)
+        || history.iter().all(|part| part.is_empty())
+    {
+        return std::borrow::Cow::Borrowed(logits);
+    }
+    let mut counts = std::collections::HashMap::<u32, u32>::new();
+    for &token in history.iter().flat_map(|part| part.iter()) {
+        *counts.entry(token).or_default() += 1;
+    }
+    let mut out = logits.to_vec();
+    for (token, count) in counts {
+        if let Some(logit) = out.get_mut(token as usize) {
+            *logit -= s.presence_penalty + s.frequency_penalty * count as f32;
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Temperature, then top-k, then top-p (nucleus) over the softcapped logits;
@@ -448,6 +481,7 @@ mod tests {
                         temperature: 0.8,
                         top_k,
                         top_p,
+                        ..Sampling::default()
                     };
                     let mut a = ChaCha8Rng::seed_from_u64(case);
                     let mut b = ChaCha8Rng::seed_from_u64(case);
@@ -463,6 +497,27 @@ mod tests {
         }
     }
     #[test]
+    fn penalties_follow_openai_and_are_off_at_zero() {
+        let logits = [1.0f32, 2.0, 3.0];
+        let off = Sampling::default();
+        assert!(matches!(
+            penalized(&logits, &off, [&[2, 2], &[1]]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let s = Sampling {
+            presence_penalty: 0.5,
+            frequency_penalty: 0.25,
+            ..Sampling::default()
+        };
+        // Token 2 twice (once committed, once drafted), token 1 once, token 0 never.
+        let out = penalized(&logits, &s, [&[2, 1], &[2]]);
+        assert_eq!(&*out, &[1.0, 2.0 - 0.75, 3.0 - 1.0]);
+        assert!(matches!(
+            penalized(&logits, &s, [&[], &[]]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+    #[test]
     fn sampling_is_greedy_at_zero_temperature_and_respects_top_k_top_p() {
         let logits = [0.0f32, 3.0, 2.9, -1.0, 3.0];
         let mut rng = ChaCha8Rng::seed_from_u64(1);
@@ -470,12 +525,14 @@ mod tests {
             temperature: 0.0,
             top_k: 64,
             top_p: 1.0,
+            ..Sampling::default()
         };
         assert_eq!(sample(&logits, &greedy, &mut rng).unwrap(), 1); // tie -> lower ID
         let top1 = Sampling {
             temperature: 1.0,
             top_k: 1,
             top_p: 1.0,
+            ..Sampling::default()
         };
         assert_eq!(sample(&logits, &top1, &mut rng).unwrap(), 1);
         // top_k 2 keeps IDs 1 and 4 (equal scores); never anything else.
@@ -483,6 +540,7 @@ mod tests {
             temperature: 1.0,
             top_k: 2,
             top_p: 1.0,
+            ..Sampling::default()
         };
         for _ in 0..200 {
             assert!(matches!(sample(&logits, &k2, &mut rng).unwrap(), 1 | 4));
@@ -492,6 +550,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1e-6,
+            ..Sampling::default()
         };
         for _ in 0..50 {
             assert_eq!(sample(&logits, &p, &mut rng).unwrap(), 1);

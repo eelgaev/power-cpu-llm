@@ -259,14 +259,14 @@ impl ModelCard {
     pub fn props(&self) -> Value {
         let mut settings = json!({ "n_ctx": self.context });
         if let Some(s) = &self.sampling {
-            // No min-p and no penalties: the sampler has none.
+            // No min-p and no repetition penalty: the sampler has neither.
             settings["params"] = json!({
                 "temperature": s.temperature,
                 "top_k": s.top_k,
                 "top_p": s.top_p,
                 "min_p": 0.0,
-                "presence_penalty": 0.0,
-                "frequency_penalty": 0.0,
+                "presence_penalty": s.presence_penalty,
+                "frequency_penalty": s.frequency_penalty,
                 "repeat_penalty": 1.0,
             });
         }

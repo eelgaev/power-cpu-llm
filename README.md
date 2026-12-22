@@ -18,7 +18,7 @@ This is not a llama.cpp backend. The GGUF reader is Rust and accepts exactly wha
   - The exact backends pass an independent NumPy reference model within 1e-4, with every MoE expert selection and every top-16 logit set identical, on full 256-position DiffusionGemma canvases and on Gemma 4 prompts.
   - Every POWER9 kernel is bit-identical to its portable Rust twin, and every change is checked byte for byte against the previous build's outputs.
 - **Pure Rust:** the GGUF reader, tokenizer, chat templates (minijinja) and the maths functions the numerics depend on (bit-exact ports of glibc 2.28's) are all Rust.
-- **Not implemented:** batching of concurrent requests, vision and audio, tool calls, and the OpenAI `stop`, `logprobs`, penalty and `response_format` parameters (requests that set them get a 400). Gemma 4 accepts `temperature`, `top_p` and `top_k`; DiffusionGemma's sampler has its own schedule and rejects them.
+- **Not implemented:** batching of concurrent requests, vision and audio, tool calls, `logprobs`, `n` > 1, `logit_bias` and non-text `response_format` (requests that ask for them get a 400; other OpenAI fields are accepted, unknown ones ignored). Gemma 4 accepts `temperature`, `top_p`, `top_k`, the presence/frequency penalties and `stop`; DiffusionGemma's sampler has its own schedule and rejects them.
 
 ## Quick start
 
