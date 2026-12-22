@@ -1,4 +1,5 @@
 mod connection;
+pub mod models;
 mod request;
 
 use crate::engine::{
@@ -148,6 +149,8 @@ struct AppState {
     counter: Arc<AtomicU64>,
     /// Required bearer token (`None`: no authentication).
     api_key: Option<Arc<str>>,
+    /// What `/v1/models` and `/props` publish.
+    card: Arc<models::ModelCard>,
 }
 
 pub struct Server {
@@ -186,7 +189,18 @@ impl Server {
                 let mut runtime = runtime.map_err(|error| error.to_string())?;
                 runtime.set_prefill_backend(config.prefill_backend).map_err(|error| error.to_string())?;
                 eprintln!("Server model {} ({:?}); backend {}; worker CPUs {:?}; context limit {} (model context {}).", config.model_id, model.spec.kind, runtime.matrix_backend(), runtime.worker_cpus(), context, model.spec.context);
-                let _ = startup.send(Ok((context, model.spec.kind == crate::engine::model::ModelKind::Autoregressive)));
+                let autoregressive = model.spec.kind == crate::engine::model::ModelKind::Autoregressive;
+                let card = models::ModelCard {
+                    id: config.model_id.clone(),
+                    created: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                    context,
+                    chat_template: config.template.clone().unwrap_or_else(|| model.vocabulary.chat_template.to_owned()),
+                    caps: models::probe(&template),
+                    reasoning_marks: Markers::new(&tokenizer).is_ok(),
+                    sampling: autoregressive.then(generation::Sampling::default),
+                    ..models::ModelCard::from_gguf(file.inventory(), &config.model_path, model.vocabulary.tokens.len())
+                };
+                let _ = startup.send(Ok((context, card)));
                 while let Some(job) = receiver.blocking_recv() {
                     execute(&runtime, &tokenizer, &template, &config.model_id, context, config.encoder_chunk, job);
                 }
@@ -194,16 +208,17 @@ impl Server {
             };
             if let Err(error) = run() { let _ = startup.send(Err(error)); }
         }).map_err(|error| error.to_string())?;
-        let (context, sampling) = initialized.recv().map_err(|error| error.to_string())??;
+        let (context, card) = initialized.recv().map_err(|error| error.to_string())??;
         Ok(Self {
             context,
             router: make_router(AppState {
                 model: Arc::new(model_id),
-                sampling,
+                sampling: card.sampling.is_some(),
                 jobs,
                 slots: Arc::new(Semaphore::new(config.queue + 1)),
                 counter: Arc::new(AtomicU64::new(1)),
                 api_key,
+                card: Arc::new(card),
             }),
         })
     }
@@ -237,7 +252,8 @@ impl Server {
 
 fn make_router(state: AppState) -> Router {
     Router::new()
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(list_models))
+        .route("/props", get(props))
         .route("/v1/chat/completions", post(chat))
         .fallback(|| async {
             ApiError {
@@ -290,10 +306,11 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
     }
     std::hint::black_box(diff) == 0
 }
-async fn models(State(state): State<AppState>) -> Json<Value> {
-    Json(
-        json!({"object":"list","data":[{"id":*state.model,"object":"model","owned_by":"power-cpu-llm"}]}),
-    )
+async fn list_models(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({"object":"list","data":[state.card.model()]}))
+}
+async fn props(State(state): State<AppState>) -> Json<Value> {
+    Json(state.card.props())
 }
 struct CancelGuard(Arc<AtomicBool>);
 impl Drop for CancelGuard {

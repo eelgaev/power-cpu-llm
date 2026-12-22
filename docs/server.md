@@ -32,7 +32,11 @@ Startup prints the resolved backend, the worker CPUs and the context limit.
 
 ## Endpoints
 
-- `GET /v1/models`: one model, `{"id", "object": "model", "owned_by": "power-cpu-llm"}`.
+- `GET /v1/models`: one model. OpenAI's `id`, `object`, `created` (load time), `owned_by` (`power-cpu-llm`); vLLM / SGLang's `max_model_len`, `root` (the GGUF file name), `parent` (`null`) and `permission`; llama.cpp's `context_length`, `architecture` (`input_modalities` `["text"]`) and `meta` (`n_ctx`, `n_ctx_train`, `n_vocab`, `vocab_type`, `n_embd`, `n_params`, `size`, `ftype`, each left out when the GGUF does not say); and Anthropic's Models API `capabilities`:
+  - `image_input.supported`: false (text only);
+  - `thinking.supported` and `thinking.types.{enabled,adaptive}.supported`: the chat template reads `enable_thinking` and the output parser separates the reasoning (Gemma 4);
+  - `effort`: `supported` false and `low` ... `max` unsupported (the template has no effort levels); `off` supported, and `default: "off"`, when thinking can be switched.
+- `GET /props`: llama.cpp's fields: `default_generation_settings` (`n_ctx`, and the sampling defaults for Gemma 4), `total_slots` (1), `model_alias`, `model_path` (the file name), `modalities`, `chat_template`, `build_info` and `chat_template_caps`. The caps come from rendering llama.cpp's probe conversations with the chat template (string and typed content, system role); the flags for tools, tool calls, preserved reasoning and reasoning effort are false because requests here cannot use them.
 - `POST /v1/chat/completions`, below.
 - Anything else: 404 in the OpenAI error shape.
 
@@ -49,6 +53,7 @@ Startup prints the resolved backend, the worker CPUs and the context limit.
 | `include_reasoning` | optional boolean (default false): also return the thought channel as `reasoning_content` |
 | `n` | only `1` |
 | `chat_template_kwargs` | `enable_thinking`, `preserve_thinking` |
+| `reasoning_effort` | optional string: `none`, `minimal` and `off` turn thinking off, any other value on (the template has no effort levels). `chat_template_kwargs.enable_thinking` wins over it. |
 | **anything else** | **400 `invalid_request`**: for example `stop`, `tools`, `logprobs`, penalties, `response_format`, image parts, tool messages and tool calls |
 
 Unsupported fields are never ignored silently.
@@ -74,4 +79,4 @@ Unsupported fields are never ignored silently.
 
 ## Tests
 
-`cargo test server::` covers the models list, every rejected field and role, the bounded queue, the context error without execution, the JSON and SSE shapes, cancellation on a dropped stream and TCP disconnect detection. Real generation is covered by the engine's tests and by `tools/acceptance-server.py` ([validation.md](validation.md#4-behaviour-tools)).
+`cargo test server::` covers the models list and `/props` (including the probe of the Gemma 4 template), every rejected field and role, the bounded queue, the context error without execution, the JSON and SSE shapes, cancellation on a dropped stream and TCP disconnect detection. Real generation is covered by the engine's tests and by `tools/acceptance-server.py` ([validation.md](validation.md#4-behaviour-tools)).

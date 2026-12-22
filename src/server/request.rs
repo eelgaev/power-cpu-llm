@@ -29,6 +29,7 @@ impl ChatInput {
                     "include_reasoning",
                     "n",
                     "chat_template_kwargs",
+                    "reasoning_effort",
                 ]
                 .contains(&key.as_str())
             {
@@ -144,8 +145,30 @@ impl ChatInput {
                 }
             }
         }
-        let chat = ChatRequest::from_openai_json(&body)
+        let mut chat = ChatRequest::from_openai_json(&body)
             .map_err(|error| ApiError::invalid(error.to_string(), "messages"))?;
+        // `reasoning_effort` as Legion takes it for templates with only
+        // `enable_thinking` (no effort levels): `none`, `minimal` and `off` turn
+        // thinking off, any other level on. `chat_template_kwargs.enable_thinking`
+        // wins over it.
+        match object.get("reasoning_effort") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(effort)) => {
+                let kwarg = object
+                    .get("chat_template_kwargs")
+                    .and_then(|kwargs| kwargs.get("enable_thinking"))
+                    .is_some_and(|value| !value.is_null());
+                if !kwarg {
+                    chat.enable_thinking = !matches!(effort.as_str(), "none" | "minimal" | "off");
+                }
+            }
+            Some(_) => {
+                return Err(ApiError::invalid(
+                    "reasoning_effort must be a string",
+                    "reasoning_effort",
+                ));
+            }
+        }
         Ok(Self {
             chat,
             config: GenerationConfig {
